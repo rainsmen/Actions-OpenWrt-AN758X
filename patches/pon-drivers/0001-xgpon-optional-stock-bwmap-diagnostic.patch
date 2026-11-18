@@ -1,0 +1,71 @@
+--- a/airoha-xpon/src/airoha-xpon-xgpon.c
++++ b/airoha-xpon/src/airoha-xpon-xgpon.c
+@@ -4,11 +4,20 @@
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
++#include <linux/module.h>
+ #include <linux/workqueue.h>
+ 
+ #include "airoha-xpon-private.h"
+ #include "airoha-xpon-omci.h"
+ #include "airoha-xpon-xgpon.h"
++
++/* Diagnostic opt-in; the control-bit meanings and OLT coverage are unverified. */
++#define AIROHA_XGPON_BWM_CHK_CTRL_STOCK 0x00820000
++
++static bool xgpon_stock_bwmap;
++module_param(xgpon_stock_bwmap, bool, 0400);
++MODULE_PARM_DESC(xgpon_stock_bwmap,
++                 "Use the stock BWmap control baseline for diagnostic comparison");
+ 
+ static void airoha_xpon_xgpon_release_mac_interfaces(struct airoha_xpon *xpon)
+ {
+@@ -415,6 +424,14 @@
+ 	airoha_xpon_xgpon_counters_start(xpon);
+ 	airoha_xpon_xgpon_release_mac_interfaces(xpon);
+ 	airoha_xgpon_write(xpon, AIROHA_XGPON_US_PROF_VLD, 0);
++	if (xgpon_stock_bwmap) {
++		dev_info(xpon->dev,
++		         "diagnostic BWmap control override: 0x%08x -> 0x%08x\n",
++		         airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL),
++		         AIROHA_XGPON_BWM_CHK_CTRL_STOCK);
++		airoha_xgpon_write(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL,
++		                   AIROHA_XGPON_BWM_CHK_CTRL_STOCK);
++	}
+ 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_RSP_TIME,
+ 	                         AIROHA_XGPON_RESPONSE_TIME_MASK, 0x551);
+ 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_O23_O4_PLOAMU_CTRL,
+--- a/airoha-xpon/src/airoha-xpon-diagnostics.c
++++ b/airoha-xpon/src/airoha-xpon-diagnostics.c
+@@ -499,13 +499,17 @@
+ 		           "fifo_error: 0x%08x\n"
+ 		           "tx_error: 0x%08x\n"
+ 		           "rx_error: 0x%08x\n"
+-		           "mbi_mpi_stop: 0x%08x\n",
++		           "mbi_mpi_stop: 0x%08x\n"
++		           "bwmap_check_control: 0x%08x\n"
++		           "bwmap_check_status: 0x%08x\n",
+ 		           airoha_xgpon_read(xpon, AIROHA_XGPON_INT_STATUS),
+ 		           airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE),
+ 		           airoha_xgpon_read(xpon, AIROHA_XGPON_FIFO_ERR_STS),
+ 		           airoha_xgpon_read(xpon, AIROHA_XGPON_TX_ERR_STS),
+ 		           airoha_xgpon_read(xpon, AIROHA_XGPON_RX_ERR_STS),
+-		           airoha_xgpon_read(xpon, AIROHA_XGPON_MBI_MPI_STOP));
++		           airoha_xgpon_read(xpon, AIROHA_XGPON_MBI_MPI_STOP),
++		           airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_CTRL),
++		           airoha_xgpon_read(xpon, AIROHA_XGPON_DBG_BWM_CHK_STS));
+ 	}
+ out:
+ 	mutex_unlock(&xpon->state_lock);
+--- a/airoha-xpon/Makefile
++++ b/airoha-xpon/Makefile
+@@ -6,7 +6,7 @@
+ include $(INCLUDE_DIR)/kernel.mk
+ 
+ PKG_NAME:=airoha-xpon
+-PKG_RELEASE:=70
++PKG_RELEASE:=71
+ PKG_LICENSE:=GPL-2.0-only
+ 
+ include $(INCLUDE_DIR)/package.mk

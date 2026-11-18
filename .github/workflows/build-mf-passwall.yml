@@ -1,0 +1,174 @@
+name: Build MF bare + PassWall
+run-name: MF bare + PassWall (${{ inputs.profile }}, BWmap=${{ inputs.stock_bwmap }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'MF flash layout; UBI and stock images are not interchangeable'
+        type: choice
+        default: nokia_xg-040g-mf-ubi
+        options:
+          - nokia_xg-040g-mf-ubi
+          - nokia_xg-040g-mf
+      stock_bwmap:
+        description: 'Enable the experimental stock BWmap baseline (0x00820000)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mf-passwall-${{ inputs.profile }}-${{ inputs.stock_bwmap }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  BUILD_ROOT: /workdir/openwrt
+  PROFILE: ${{ inputs.profile }}
+  STOCK_BWMAP: ${{ inputs.stock_bwmap }}
+  CCACHE_DIR: /workdir/ccache
+  CCACHE_MAXSIZE: 5G
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare runner
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force
+          sudo swapoff -a
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm lld dwarves bc flex bison gawk gettext \
+            libssl-dev libelf-dev libncurses-dev libpython3-dev zlib1g-dev \
+            lib32gcc-s1 lib32stdc++6 libc6-dev-i386 g++-multilib gcc-multilib \
+            python3 python3-setuptools python3-pyelftools python3-docutils \
+            rsync file wget curl git subversion unzip zip xz-utils zstd \
+            patch diffutils ccache swig time pkgconf device-tree-compiler
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$USER" /workdir
+          df -h /workdir
+          free -h
+
+      - name: Fetch locked source
+        run: |
+          python3 scripts/mf-passwall.py clone "$BUILD_ROOT"
+          python3 scripts/mf-passwall.py feeds "$BUILD_ROOT"
+
+      - name: Restore downloads
+        uses: actions/cache@v4
+        with:
+          path: /workdir/openwrt/dl
+          key: mf-passwall-dl-${{ runner.os }}-${{ hashFiles('configs/mf-passwall.lock.json') }}
+          restore-keys: mf-passwall-dl-${{ runner.os }}-
+
+      - name: Restore toolchain and host tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            /workdir/openwrt/staging_dir/host*
+            /workdir/openwrt/staging_dir/toolchain*
+            /workdir/openwrt/build_dir/host*
+            /workdir/openwrt/build_dir/toolchain*
+          key: mf-passwall-toolchain-v1-${{ runner.os }}-${{ hashFiles('configs/mf-passwall.lock.json') }}
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: /workdir/ccache
+          key: mf-passwall-ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: mf-passwall-ccache-${{ runner.os }}-
+
+      - name: Install locked feeds and apply PON patch
+        run: |
+          cd "$BUILD_ROOT"
+          ./scripts/feeds update -a
+          python3 "$GITHUB_WORKSPACE/scripts/mf-passwall.py" patch "$BUILD_ROOT" \
+            --stock-bwmap "$STOCK_BWMAP"
+          ./scripts/feeds install -a
+
+      - name: Configure bare + PassWall with only sing-box and naiveproxy
+        run: |
+          python3 scripts/mf-passwall.py configure "$BUILD_ROOT" --profile "$PROFILE"
+          make -C "$BUILD_ROOT" defconfig
+          python3 scripts/mf-passwall.py verify-config "$BUILD_ROOT" --profile "$PROFILE"
+          python3 scripts/mf-passwall.py metadata "$BUILD_ROOT" \
+            --profile "$PROFILE" --stock-bwmap "$STOCK_BWMAP"
+          {
+            echo '### Build configuration'
+            echo "- Device: $PROFILE"
+            echo '- Variant: bare + PassWall'
+            echo '- Proxy cores: sing-box and naiveproxy only'
+            echo "- Experimental stock BWmap: $STOCK_BWMAP"
+            echo '- Independent V2Ray/Xray/SS/SSR and other proxy cores: excluded'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download sources
+        run: |
+          cd "$BUILD_ROOT"
+          make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/download.log"
+
+      - name: Compile firmware
+        run: |
+          cd "$BUILD_ROOT"
+          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)} END{print m<p?m:p}' /proc/meminfo)
+          JOBS=$(( JOBS < 1 ? 1 : JOBS ))
+          echo "Compile jobs: $JOBS"
+          make -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify image packages and collect provenance
+        run: |
+          python3 scripts/mf-passwall.py verify-config "$BUILD_ROOT" --profile "$PROFILE"
+          python3 scripts/mf-passwall.py verify-manifest "$BUILD_ROOT" --profile "$PROFILE"
+          python3 scripts/mf-passwall.py verify-rootfs "$BUILD_ROOT" \
+            --stock-bwmap "$STOCK_BWMAP"
+          python3 scripts/mf-passwall.py metadata "$BUILD_ROOT" \
+            --profile "$PROFILE" --stock-bwmap "$STOCK_BWMAP"
+          mkdir -p "$GITHUB_WORKSPACE/firmware-output"
+          find "$BUILD_ROOT/bin/targets/airoha/an7583" -maxdepth 1 -type f \
+            -exec cp -t "$GITHUB_WORKSPACE/firmware-output" {} +
+          cd "$GITHUB_WORKSPACE/firmware-output"
+          sha256sum * > "$GITHUB_WORKSPACE/firmware-sha256sums"
+          cp "$GITHUB_WORKSPACE/firmware-sha256sums" ./firmware-sha256sums
+          echo 'Image manifest passed the proxy core allowlist checks.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: PonWrt-${{ inputs.profile }}-bare-passwall-singbox-naive-bwmap-${{ inputs.stock_bwmap }}-${{ github.run_number }}
+          path: firmware-output/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mf-passwall-diagnostics-${{ github.run_number }}
+          path: |
+            build.log
+            download.log
+            /workdir/openwrt/.config
+            /workdir/openwrt/feeds.conf.default
+            /workdir/openwrt/logs/
+            /workdir/openwrt/bin/targets/airoha/an7583/*.buildinfo
+            /workdir/openwrt/bin/targets/airoha/an7583/mf-passwall-build.json
+            /workdir/openwrt/bin/targets/airoha/an7583/pon-drivers-applied.diff
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
