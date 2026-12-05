@@ -1,0 +1,17 @@
+#!/bin/sh
+# Read-only diagnostics. No UCI changes, credential dumps or recovery writes.
+case "$1" in
+    '') usage=usage ;;
+    --hardware) usage=usage_hw ;;
+    *) echo "Usage: mf-pon-status [--hardware]" >&2; exit 2 ;;
+esac
+for path in /sys/kernel/debug/ppe/config /sys/kernel/debug/ppe/bind_rate \
+    "/sys/kernel/debug/ppe/$usage" /sys/kernel/debug/airoha-xpon-pon0/mac \
+    /sys/kernel/debug/airoha-xpon-pon0/datapath; do
+    if [ -r "$path" ]; then
+        printf '\n%s\n' "$path"
+        cat "$path" || exit 1
+    else
+        printf '\nUnavailable: %s\n' "$path"
+    fi
+done

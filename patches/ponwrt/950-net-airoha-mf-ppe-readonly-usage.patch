@@ -1,0 +1,125 @@
+Subject: [PATCH] net: airoha: add bounded, cached SRAM occupancy diagnostics
+
+Adapt the occupancy idea from zhoufla/ponwrt 939 to the locked MF baseline.
+Keep software-shadow and manual hardware readback semantics explicit.
+No RX hook, register-write endpoint, NPU reload or datapath tuning.
+Hardware readback is on demand only, cached for 30s, and may take time.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -5,6 +5,11 @@
+  */
+ 
+ #include "airoha_regs.h"
++#include <linux/jiffies.h>
++#include <linux/mutex.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++
+ #include "airoha_eth.h"
+ 
+ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
+@@ -288,9 +293,103 @@
+ 	.write = airoha_ppe_debugfs_bind_rate_write,
+ };
+ 
++/* SRAM shadows do not track hardware aging; expose manual readback
++ * separately. Neither path changes allocation, bind rate, NPU or RX.
++ */
++struct airoha_ppe_usage_sample {
++	unsigned long sampled;
++	u32 used, bound, failed;
++	bool valid;
++};
++
++struct airoha_ppe_usage_cache {
++	struct airoha_ppe *ppe;
++	struct mutex lock;
++	struct airoha_ppe_usage_sample sample[2];
++};
++
++static int airoha_ppe_debugfs_usage_read(struct seq_file *m, bool hardware)
++{
++	struct airoha_ppe_usage_cache *cache = m->private;
++	struct airoha_ppe *ppe = cache->ppe;
++	struct airoha_foe_entry *foe = ppe->foe;
++	struct airoha_ppe_usage_sample *saved, sample = {};
++	u32 total, i;
++
++	/* Only SRAM indices, bounded by the allocation. The pinned baseline
++	 * does not enable DRAM. Never scan its index hole.
++	 */
++	total = min_t(u32, PPE_SRAM_NUM_ENTRIES * ppe->eth->soc->num_ppe,
++		      airoha_ppe_get_total_num_entries(ppe));
++	if (mutex_lock_interruptible(&cache->lock))
++		return -ERESTARTSYS;
++	saved = &cache->sample[hardware];
++	if (!saved->valid || time_after_eq(jiffies, saved->sampled + 30 * HZ)) {
++		for (i = 0; i < total; i++) {
++			struct airoha_foe_entry *entry;
++			u32 state;
++
++			/* Existing locked read request, one entry at a time.
++			 * No FOE/configuration writes or RX-path instrumentation.
++			 */
++			entry = hardware ? airoha_ppe_foe_get_entry(ppe, i) : &foe[i];
++			if (!entry) {
++				sample.failed++;
++			} else {
++				state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE,
++						  READ_ONCE(entry->ib1));
++				sample.used += state != AIROHA_FOE_STATE_INVALID;
++				sample.bound += state == AIROHA_FOE_STATE_BIND;
++			}
++			if (!(i & 63)) {
++				cond_resched();
++				if (fatal_signal_pending(current)) {
++					mutex_unlock(&cache->lock);
++					return -ERESTARTSYS;
++				}
++			}
++		}
++		sample.sampled = jiffies;
++		sample.valid = true;
++		*saved = sample;
++	}
++	sample = *saved;
++	mutex_unlock(&cache->lock);
++
++	seq_printf(m, "scope=sram source=%s used=%u bound=%u total=%u "
++		   "failed=%u age_ms=%u atomic_snapshot=0\n",
++		   hardware ? "hardware_readback" : "software_shadow",
++		   sample.used, sample.bound, total, sample.failed,
++		   jiffies_to_msecs(jiffies - sample.sampled));
++	return 0;
++}
++
++static int airoha_ppe_debugfs_usage_show(struct seq_file *m, void *private)
++{
++	return airoha_ppe_debugfs_usage_read(m, false);
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_usage);
++
++static int airoha_ppe_debugfs_usage_hw_show(struct seq_file *m, void *private)
++{
++	return airoha_ppe_debugfs_usage_read(m, true);
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_usage_hw);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
++	struct airoha_ppe_usage_cache *cache;
++
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
++	cache = devm_kzalloc(ppe->eth->dev, sizeof(*cache), GFP_KERNEL);
++	if (cache) {
++		cache->ppe = ppe;
++		mutex_init(&cache->lock);
++		debugfs_create_file("usage", 0400, ppe->debugfs_dir, cache,
++				    &airoha_ppe_debugfs_usage_fops);
++		debugfs_create_file("usage_hw", 0400, ppe->debugfs_dir, cache,
++				    &airoha_ppe_debugfs_usage_hw_fops);
++	}
+ 	debugfs_create_file("config", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_config_fops);
+ 	debugfs_create_file("bind_rate", 0644, ppe->debugfs_dir, ppe,
